@@ -11,12 +11,12 @@ import requests
 from requests import RequestException, Session
 
 from config import (
-    DRY_RUN,
     GATEKEEPER_API_KEY,
     GATEKEEPER_BASE_URL,
     GATEKEEPER_SITE_NAME,
+    GYMMASTER_API_KEY,
+    GYMMASTER_BASE_URL,
     LOG_FILE,
-    ONFON_ACCESS_KEY,
     ONFON_API_KEY,
     ONFON_CLIENT_ID,
     ONFON_SENDER_ID,
@@ -35,21 +35,22 @@ class MemberForSms:
     member_id: Any
 
 
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+
 def configure_logging() -> None:
-    """Configure application-wide logging."""
-    log_path = LOG_FILE
-    log_dir = os.path.dirname(log_path)
+    log_dir = os.path.dirname(LOG_FILE)
     if log_dir and not os.path.exists(log_dir):
         os.makedirs(log_dir, exist_ok=True)
 
-    # Clear any existing handlers so we do not duplicate logs on repeated runs.
     root_logger = logging.getLogger()
     if root_logger.handlers:
         root_logger.handlers.clear()
 
     formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
 
-    file_handler = logging.FileHandler(log_path)
+    file_handler = logging.FileHandler(LOG_FILE)
     file_handler.setFormatter(formatter)
 
     stream_handler = logging.StreamHandler(sys.stdout)
@@ -60,16 +61,23 @@ def configure_logging() -> None:
     root_logger.addHandler(stream_handler)
 
 
+# ---------------------------------------------------------------------------
+# HTTP session
+# ---------------------------------------------------------------------------
+
 def get_requests_session() -> Session:
     session = requests.Session()
-    # Configure BasicAuth for Gatekeeper if credentials are present.
     if GATEKEEPER_SITE_NAME and GATEKEEPER_API_KEY:
         session.auth = (GATEKEEPER_SITE_NAME, GATEKEEPER_API_KEY)
     return session
 
 
+# ---------------------------------------------------------------------------
+# GymMaster — Gatekeeper (membership / expiry data)
+# ---------------------------------------------------------------------------
+
 def get_members(session: Session) -> List[Dict[str, Any]]:
-    """Fetch all members from GymMaster Gatekeeper API."""
+    """Fetch all members from the GymMaster Gatekeeper API."""
     url = f"{GATEKEEPER_BASE_URL.rstrip('/')}/members"
     try:
         resp = session.get(url, timeout=REQUEST_TIMEOUT_SECONDS)
@@ -88,9 +96,7 @@ def get_members(session: Session) -> List[Dict[str, Any]]:
     try:
         data = resp.json()
     except ValueError:
-        logging.error(
-            "Gatekeeper /members response was not valid JSON: %s", resp.text
-        )
+        logging.error("Gatekeeper /members response was not valid JSON: %s", resp.text)
         return []
 
     if isinstance(data, dict):
@@ -102,40 +108,11 @@ def get_members(session: Session) -> List[Dict[str, Any]]:
     return []
 
 
-def _receives_sms_flag(value: Any) -> bool:
-    if value is None:
-        return False
-    s = str(value).strip().lower()
-    return s in {"1", "true", "yes", "y"}
-
-
-def filter_members_for_sms(members: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Filter members that have a usable phone number.
-
-    We intentionally do NOT check an explicit receivesms flag here, as the
-    Gatekeeper /members schema does not expose it. All members with an
-    expiring membership and a phone will be considered eligible.
-    """
-    eligible: List[Dict[str, Any]] = []
-    for m in members:
-        phone = m.get("phonecell") or m.get("phone")
-        if not phone:
-            logging.debug(
-                "Skipping member id=%s: no phone field present",
-                m.get("id") or m.get("memberid"),
-            )
-            continue
-        eligible.append(m)
-    logging.info("Filtered %d members with phone numbers", len(eligible))
-    return eligible
-
-
 def gatekeeper_date_to_str(enddate_obj: Any) -> Optional[str]:
-    """Convert a Gatekeeper date object or string into YYYY-MM-DD."""
+    """Normalise a Gatekeeper enddate value to YYYY-MM-DD, or None."""
     if enddate_obj is None:
         return None
 
-    # Newer Gatekeeper responses often use a dict with year/month/day.
     if isinstance(enddate_obj, dict):
         year = enddate_obj.get("year")
         month = enddate_obj.get("month")
@@ -147,163 +124,260 @@ def gatekeeper_date_to_str(enddate_obj: Any) -> Optional[str]:
                 return None
         return None
 
-    # Already a string; assume it's comparable to target_date (YYYY-MM-DD).
     if isinstance(enddate_obj, str):
         value = enddate_obj.strip()
-        if not value:
-            return None
-        # Treat \"Open Ended\" or similar as open-ended.
-        if value.lower() == "open ended":
+        if not value or value.lower() == "open ended":
             return None
         return value
 
     return None
 
 
-def get_target_date_str() -> str:
-    """Return the date string (YYYY-MM-DD) we consider 'tomorrow'.
-
-    Can be overridden via the SMS_REMINDER_TARGET_DATE environment variable
-    for testing purposes.
-    """
-    override = os.getenv("SMS_REMINDER_TARGET_DATE")
-    if override:
-        return override
-    return (date.today() + timedelta(days=1)).strftime("%Y-%m-%d")
-
-
-def normalize_phone(raw_phone: str) -> Optional[str]:
-    """Normalize a phone number to Onfon-compatible format (e.g. 2547...)."""
-    if not raw_phone:
-        return None
-
-    # Keep digits only
-    digits = re.sub(r"\D", "", raw_phone)
-
-    # Kenyan MSISDN starting with 0, e.g. 0703...
-    if len(digits) == 10 and digits.startswith("0"):
-        return "254" + digits[1:]
-
-    # Already in international format without +
-    if len(digits) == 12 and digits.startswith("254"):
-        return digits
-
-    logging.warning("Unable to normalize phone number '%s' (digits='%s')", raw_phone, digits)
-    return None
-
-
 def find_members_expiring_on(
     members: List[Dict[str, Any]], target_date: str
-) -> List[MemberForSms]:
-    """Return members whose memberships expire on target_date using Gatekeeper data."""
-    results: List[MemberForSms] = []
-    seen_ids = set()
+) -> List[Dict[str, Any]]:
+    """Return Gatekeeper member records whose membership expires on target_date."""
+    results: List[Dict[str, Any]] = []
+    seen_ids: set = set()
 
     for member in members:
         member_id = member.get("id") or member.get("memberid")
+        if member_id is None:
+            continue
+
         memberships = member.get("membership") or []
         if not isinstance(memberships, list):
             continue
 
         for ms in memberships:
             enddate = gatekeeper_date_to_str(ms.get("enddate"))
-            if not enddate:
+            if not enddate or enddate != target_date:
                 continue
 
-            if enddate == target_date:
-                if member_id in seen_ids:
-                    # Already flagged this member; just log additional info.
-                    logging.info(
-                        "Member id=%s has multiple memberships expiring on %s",
-                        member_id,
-                        target_date,
-                    )
-                    continue
-
-                raw_phone = member.get("phonecell") or member.get("phone")
-                normalized = normalize_phone(raw_phone or "")
-                if not normalized:
-                    logging.warning(
-                        "Skipping member id=%s due to un-normalisable phone '%s'",
-                        member_id,
-                        raw_phone,
-                    )
-                    continue
-
-                name_parts = []
-                first = member.get("firstname") or member.get("first_name")
-                last = member.get("lastname") or member.get("last_name")
-                if first:
-                    name_parts.append(str(first))
-                if last:
-                    name_parts.append(str(last))
-                name = " ".join(name_parts) if name_parts else str(
-                    member.get("name") or "Member"
+            if member_id in seen_ids:
+                logging.info(
+                    "Member id=%s has multiple memberships expiring on %s; "
+                    "only one SMS will be sent",
+                    member_id,
+                    target_date,
                 )
+                continue
 
-                results.append(
-                    MemberForSms(
-                        name=name,
-                        raw_phone=raw_phone or "",
-                        normalized_phone=normalized,
-                        enddate=enddate,
-                        member_id=member_id,
-                    )
-                )
-                seen_ids.add(member_id)
+            results.append(
+                {
+                    "memberid": member_id,
+                    "name": str(member.get("name") or "Member"),
+                    "enddate": enddate,
+                }
+            )
+            seen_ids.add(member_id)
 
     logging.info(
-        "Found %d members with memberships expiring on %s", len(results), target_date
+        "Found %d member(s) with memberships expiring on %s",
+        len(results),
+        target_date,
     )
     return results
 
 
+# ---------------------------------------------------------------------------
+# GymMaster — Portal API (contact / phone data)
+# ---------------------------------------------------------------------------
+
+def get_portal_members(session: Session) -> List[Dict[str, Any]]:
+    """Fetch all members from the GymMaster portal API for contact details."""
+    if not GYMMASTER_API_KEY or not GYMMASTER_BASE_URL:
+        logging.error(
+            "Portal API configuration missing; GYMMASTER_API_KEY or "
+            "GYMMASTER_BASE_URL is not set."
+        )
+        return []
+
+    url = f"{GYMMASTER_BASE_URL.rstrip('/')}/members"
+    try:
+        resp = session.get(
+            url,
+            params={"api_key": GYMMASTER_API_KEY},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+    except RequestException:
+        logging.exception("Failed to fetch members from GymMaster portal API")
+        return []
+
+    if resp.status_code != 200:
+        logging.error(
+            "Portal /members request failed: status=%s body=%s",
+            resp.status_code,
+            resp.text,
+        )
+        return []
+
+    try:
+        data = resp.json()
+    except ValueError:
+        logging.error("Portal /members response was not valid JSON: %s", resp.text)
+        return []
+
+    if isinstance(data, list):
+        return data
+
+    if isinstance(data, dict):
+        for key in ("members", "data", "member", "results", "result", "items"):
+            members = data.get(key)
+            if isinstance(members, list):
+                return members
+        logging.error(
+            "Unexpected portal /members payload; top-level keys: %s",
+            list(data.keys()),
+        )
+    else:
+        logging.error(
+            "Unexpected portal /members payload type: %s", type(data).__name__
+        )
+    return []
+
+
+def build_portal_member_index(
+    portal_members: List[Dict[str, Any]],
+) -> Dict[int, Dict[str, Any]]:
+    """Index portal members by integer member id, keeping only those with a phone."""
+    index: Dict[int, Dict[str, Any]] = {}
+
+    for m in portal_members:
+        member_id = m.get("memberid") or m.get("id")
+        if member_id is None:
+            continue
+        try:
+            member_id_int = int(member_id)
+        except (TypeError, ValueError):
+            continue
+
+        phone = m.get("phonecell") or m.get("phone")
+        if not phone:
+            continue
+
+        index[member_id_int] = {
+            "raw_phone": phone,
+            "receivesms": m.get("receivesms"),
+        }
+
+    logging.info("Built portal member index with %d entries", len(index))
+    return index
+
+
+# ---------------------------------------------------------------------------
+# Phone normalisation
+# ---------------------------------------------------------------------------
+
+def normalize_phone(raw_phone: str) -> Optional[str]:
+    """Return an Onfon-compatible number (e.g. 2547XXXXXXXX), or None."""
+    if not raw_phone:
+        return None
+
+    digits = re.sub(r"\D", "", raw_phone)
+
+    if len(digits) == 10 and digits.startswith("0"):
+        return "254" + digits[1:]
+
+    if len(digits) == 12 and digits.startswith("254"):
+        return digits
+
+    logging.warning(
+        "Unable to normalise phone '%s' (digits='%s'); member will be skipped",
+        raw_phone,
+        digits,
+    )
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Merge expiry + phone data
+# ---------------------------------------------------------------------------
+
+def attach_phones_to_expiring(
+    expiring: List[Dict[str, Any]],
+    portal_index: Dict[int, Dict[str, Any]],
+) -> List[MemberForSms]:
+    """Combine Gatekeeper expiry records with portal phone numbers."""
+    results: List[MemberForSms] = []
+
+    for e in expiring:
+        member_id = e.get("memberid")
+        if member_id is None:
+            continue
+        try:
+            member_id_int = int(member_id)
+        except (TypeError, ValueError):
+            continue
+
+        portal_info = portal_index.get(member_id_int)
+        if not portal_info:
+            logging.warning(
+                "No portal contact record for expiring member id=%s; skipping",
+                member_id_int,
+            )
+            continue
+
+        # Honour the member's SMS opt-out preference when the flag is present.
+        receivesms = portal_info.get("receivesms")
+        if receivesms is not None:
+            flag = str(receivesms).strip().lower()
+            if flag not in {"1", "true", "yes", "y"}:
+                logging.info(
+                    "Member id=%s has opted out of SMS; skipping", member_id_int
+                )
+                continue
+
+        raw_phone = portal_info.get("raw_phone") or ""
+        normalized = normalize_phone(raw_phone)
+        if not normalized:
+            continue
+
+        results.append(
+            MemberForSms(
+                name=str(e.get("name") or "Member"),
+                raw_phone=raw_phone,
+                normalized_phone=normalized,
+                enddate=str(e.get("enddate") or ""),
+                member_id=member_id_int,
+            )
+        )
+
+    logging.info("Resolved phone numbers for %d expiring member(s)", len(results))
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Onfon SMS
+# ---------------------------------------------------------------------------
+
 def build_onfon_payload(
     expiring_members: List[MemberForSms], target_date: str
 ) -> Dict[str, Any]:
-    """Build the Onfon bulk SMS payload."""
-    message_parameters = []
-    for m in expiring_members:
-        text = SMS_TEMPLATE.format(name=m.name, date=target_date)
-        message_parameters.append(
-            {
-                "Number": m.normalized_phone,
-                "Text": text,
-            }
-        )
-
-    payload: Dict[str, Any] = {
+    return {
         "SenderId": ONFON_SENDER_ID,
         "IsUnicode": False,
         "IsFlash": False,
-        "MessageParameters": message_parameters,
+        "MessageParameters": [
+            {
+                "Number": m.normalized_phone,
+                "Text": SMS_TEMPLATE.format(name=m.name, date=target_date),
+            }
+            for m in expiring_members
+        ],
         "ApiKey": ONFON_API_KEY,
         "ClientId": ONFON_CLIENT_ID,
     }
-    return payload
 
 
-def send_bulk_sms(session: Session, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Send bulk SMS via Onfon or log the payload when in DRY_RUN mode."""
-    if DRY_RUN:
-        logging.info(
-            "DRY_RUN enabled; would send Onfon payload: %s",
-            json.dumps(payload, ensure_ascii=False),
-        )
-        return {
-            "DryRun": True,
-            "Count": len(payload.get("MessageParameters", [])),
-        }
-
-    headers = {
-        "Content-Type": "application/json",
-        "AccessKey": ONFON_ACCESS_KEY,
-    }
-
+def send_bulk_sms(
+    session: Session, payload: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """POST the bulk SMS payload to Onfon and return the parsed response."""
     try:
         resp = session.post(
             ONFON_URL,
-            headers=headers,
+            headers={"Content-Type": "application/json"},
             json=payload,
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
@@ -319,10 +393,9 @@ def send_bulk_sms(session: Session, payload: Dict[str, Any]) -> Optional[Dict[st
 
     if resp.status_code != 200:
         logging.error(
-            "Onfon request failed: status=%s body=%s parsed=%s",
+            "Onfon request failed: status=%s body=%s",
             resp.status_code,
             resp.text,
-            data,
         )
         return data
 
@@ -330,55 +403,108 @@ def send_bulk_sms(session: Session, payload: Dict[str, Any]) -> Optional[Dict[st
     return data
 
 
+def log_onfon_results(response: Dict[str, Any]) -> None:
+    """Log a per-message summary from the Onfon response."""
+    try:
+        messages = (
+            response.get("Data")
+            or response.get("MessageData")
+            or response.get("messages")
+            or []
+        )
+        if not isinstance(messages, list):
+            return
+        for item in messages:
+            number = item.get("MobileNumber") or item.get("Number") or item.get("Recipient")
+            message_id = item.get("MessageId") or item.get("MessageID")
+            error_code = item.get("MessageErrorCode")
+            error_desc = item.get("MessageErrorDescription")
+            if error_code and str(error_code) != "0":
+                logging.error(
+                    "SMS failed: number=%s error_code=%s error_desc=%s",
+                    number,
+                    error_code,
+                    error_desc,
+                )
+            else:
+                logging.info(
+                    "SMS dispatched: number=%s message_id=%s",
+                    number,
+                    message_id,
+                )
+    except Exception:
+        logging.exception("Error while logging per-message Onfon results")
+
+
+# ---------------------------------------------------------------------------
+# Target date
+# ---------------------------------------------------------------------------
+
+def get_target_date_str() -> str:
+    """Tomorrow's date as YYYY-MM-DD. Override via SMS_REMINDER_TARGET_DATE env var."""
+    override = os.getenv("SMS_REMINDER_TARGET_DATE")
+    if override:
+        logging.info("Using overridden target date: %s", override)
+        return override
+    return (date.today() + timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+# ---------------------------------------------------------------------------
+# Orchestration
+# ---------------------------------------------------------------------------
+
 def main() -> int:
     configure_logging()
-    logging.info("Starting GymMaster → Onfon SMS expiry reminder script")
+    logging.info("=== GymMaster → Onfon SMS expiry reminder started ===")
 
     session = get_requests_session()
     target_date = get_target_date_str()
     logging.info("Target expiry date: %s", target_date)
 
+    # 1. Fetch all members from Gatekeeper (has membership/expiry data).
     members = get_members(session)
     if not members:
-        logging.warning("No members returned from GymMaster")
+        logging.warning("No members returned from Gatekeeper API; exiting")
         return 0
 
-    eligible_members = filter_members_for_sms(members)
-    if not eligible_members:
-        logging.info("No members eligible for SMS based on receivesms/phone filters")
+    # 2. Find members whose membership expires tomorrow.
+    expiring = find_members_expiring_on(members, target_date)
+    if not expiring:
+        logging.info("No memberships expiring on %s; nothing to send", target_date)
         return 0
 
-    expiring_members = find_members_expiring_on(eligible_members, target_date)
-    if not expiring_members:
-        logging.info("No memberships expiring on %s", target_date)
+    # 3. Fetch portal members to resolve phone numbers.
+    portal_members = get_portal_members(session)
+    if not portal_members:
+        logging.warning("No members returned from portal API; cannot resolve phones")
         return 0
 
-    payload = build_onfon_payload(expiring_members, target_date)
+    portal_index = build_portal_member_index(portal_members)
+    if not portal_index:
+        logging.warning("Portal member index is empty; no usable phone numbers")
+        return 0
+
+    # 4. Merge expiry data with phone numbers.
+    expiring_with_phones = attach_phones_to_expiring(expiring, portal_index)
+    if not expiring_with_phones:
+        logging.info("No expiring members on %s have a usable phone number", target_date)
+        return 0
+
+    # 5. Build and send bulk SMS.
+    payload = build_onfon_payload(expiring_with_phones, target_date)
+    logging.info(
+        "Sending SMS to %d member(s): %s",
+        len(expiring_with_phones),
+        [m.name for m in expiring_with_phones],
+    )
+
     response = send_bulk_sms(session, payload)
-
     if response is None:
-        logging.error("Failed to send SMS via Onfon; see previous logs for details")
+        logging.error("SMS send failed; see above for details")
         return 1
 
-    # Best-effort per-member logging based on response structure.
-    # Exact response format may differ; this is intentionally generic.
-    try:
-        messages_info = response.get("MessageData") or response.get("messages") or []
-        if isinstance(messages_info, list):
-            for info in messages_info:
-                number = info.get("Number") or info.get("Recipient")
-                message_id = info.get("MessageId") or info.get("MessageID")
-                status = info.get("Status") or info.get("StatusCode")
-                logging.info(
-                    "Onfon message sent: number=%s message_id=%s status=%s",
-                    number,
-                    message_id,
-                    status,
-                )
-    except Exception:
-        logging.exception("Error while attempting to log per-message Onfon results")
-
-    logging.info("Finished GymMaster → Onfon SMS expiry reminder run")
+    log_onfon_results(response)
+    logging.info("=== GymMaster → Onfon SMS expiry reminder finished ===")
     return 0
 
 
@@ -386,13 +512,10 @@ if __name__ == "__main__":
     try:
         exit_code = main()
     except Exception:
-        # Ensure we always log unexpected exceptions.
         try:
-            logging.exception("Unhandled exception in sms_reminder main")
+            logging.exception("Unhandled exception in sms_reminder")
         except Exception:
-            # Logging configuration itself may have failed; fall back to stderr.
-            print("Unhandled exception in sms_reminder main", file=sys.stderr)
+            print("Unhandled exception in sms_reminder", file=sys.stderr)
         sys.exit(1)
     else:
         sys.exit(exit_code)
-

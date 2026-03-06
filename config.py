@@ -54,17 +54,21 @@ ONFON_URL = os.getenv(
 # Message — {name} and {date} will be replaced dynamically
 SMS_TEMPLATE = os.getenv(
     "SMS_TEMPLATE",
-    "Hi {name}, your membership at YourGym expires tomorrow ({date}). "
-    "Please renew to avoid interruption. Call us on XXXX.",
+    "Hi {name}, your membership at Nextgen Gym expires tomorrow ({date}). "
+    "Please renew to avoid interruption. Call us on 0746390390.",
 )
 
 # Logging
 LOG_FILE = os.getenv("SMS_REMINDER_LOG_FILE", "logs/sms.log")
 
 # Behaviour toggles
-# If True (or 1), the script will not call the Onfon API; it only builds and logs the payload.
+# If True (or 1), the script will not call the Onfon API for real members; it only builds and logs the payload.
 _dry_run = os.getenv("SMS_REMINDER_DRY_RUN", "true").strip().lower()
 DRY_RUN = _dry_run in ("1", "true", "yes", "on")
+
+# Optional: when DRY_RUN is true, send one real SMS to this number to verify Onfon (e.g. 254712345678).
+# No SMS are sent to expiring members; only this test number receives one message.
+SMS_REMINDER_TEST_PHONE = os.getenv("SMS_REMINDER_TEST_PHONE", "").strip()
 
 # Network
 try:
