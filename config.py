@@ -60,6 +60,15 @@ SMS_TEMPLATE = os.getenv(
 
 # Logging
 LOG_FILE = os.getenv("SMS_REMINDER_LOG_FILE", "logs/sms.log")
+try:
+    LOG_MAX_BYTES = int(os.getenv("SMS_REMINDER_LOG_MAX_BYTES", str(5 * 1024 * 1024)))
+except ValueError:
+    LOG_MAX_BYTES = 5 * 1024 * 1024
+
+try:
+    LOG_BACKUP_COUNT = int(os.getenv("SMS_REMINDER_LOG_BACKUP_COUNT", "7"))
+except ValueError:
+    LOG_BACKUP_COUNT = 7
 
 # Behaviour toggles
 # If True (or 1), the script will not call the Onfon API for real members; it only builds and logs the payload.

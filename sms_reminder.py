@@ -5,6 +5,7 @@ import re
 import sys
 from dataclasses import dataclass
 from datetime import date, timedelta
+from logging.handlers import RotatingFileHandler
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -16,7 +17,9 @@ from config import (
     GATEKEEPER_SITE_NAME,
     GYMMASTER_API_KEY,
     GYMMASTER_BASE_URL,
+    LOG_BACKUP_COUNT,
     LOG_FILE,
+    LOG_MAX_BYTES,
     ONFON_API_KEY,
     ONFON_CLIENT_ID,
     ONFON_SENDER_ID,
@@ -50,7 +53,12 @@ def configure_logging() -> None:
 
     formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
 
-    file_handler = logging.FileHandler(LOG_FILE)
+    file_handler = RotatingFileHandler(
+        LOG_FILE,
+        maxBytes=LOG_MAX_BYTES,
+        backupCount=LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
     file_handler.setFormatter(formatter)
 
     stream_handler = logging.StreamHandler(sys.stdout)
