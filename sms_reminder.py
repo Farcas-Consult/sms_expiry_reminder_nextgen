@@ -141,6 +141,17 @@ def gatekeeper_date_to_str(enddate_obj: Any) -> Optional[str]:
     return None
 
 
+def _member_has_renewal_on_or_after(
+    memberships: List[Dict[str, Any]], target_date: str
+) -> bool:
+    """Return True if any membership starts on or after target_date (member has already renewed)."""
+    for ms in memberships:
+        start_str = gatekeeper_date_to_str(ms.get("startdate"))
+        if start_str and start_str >= target_date:
+            return True
+    return False
+
+
 def find_members_expiring_on(
     members: List[Dict[str, Any]], target_date: str
 ) -> List[Dict[str, Any]]:
@@ -168,6 +179,13 @@ def find_members_expiring_on(
                     "only one SMS will be sent",
                     member_id,
                     target_date,
+                )
+                continue
+
+            if _member_has_renewal_on_or_after(memberships, target_date):
+                logging.info(
+                    "Member id=%s has a future/upcoming membership; skipping expiry reminder",
+                    member_id,
                 )
                 continue
 
