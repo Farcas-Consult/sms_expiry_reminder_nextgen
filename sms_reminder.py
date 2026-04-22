@@ -4,7 +4,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from typing import Any, Dict, List, Optional
 
@@ -25,6 +25,7 @@ from config import (
     ONFON_SENDER_ID,
     ONFON_URL,
     REQUEST_TIMEOUT_SECONDS,
+    SMS_REMINDER_API_ENDDATE_OFFSET_DAYS,
     SMS_TEMPLATE,
 )
 
@@ -152,12 +153,34 @@ def _member_has_renewal_on_or_after(
     return False
 
 
+def shift_ymd_str(date_str: str, offset_days: int) -> Optional[str]:
+    """Shift a YYYY-MM-DD string by offset_days and return YYYY-MM-DD."""
+    try:
+        parsed = datetime.strptime(date_str, "%Y-%m-%d").date()
+    except ValueError:
+        logging.warning("Unable to parse date '%s' for offset adjustment", date_str)
+        return None
+    return (parsed + timedelta(days=offset_days)).strftime("%Y-%m-%d")
+
+
 def find_members_expiring_on(
     members: List[Dict[str, Any]], target_date: str
 ) -> List[Dict[str, Any]]:
     """Return Gatekeeper member records whose membership expires on target_date."""
     results: List[Dict[str, Any]] = []
     seen_ids: set = set()
+    api_match_date = shift_ymd_str(target_date, SMS_REMINDER_API_ENDDATE_OFFSET_DAYS)
+    if api_match_date is None:
+        logging.error("Could not derive API match date from target date %s", target_date)
+        return results
+
+    if SMS_REMINDER_API_ENDDATE_OFFSET_DAYS:
+        logging.info(
+            "Applying API end-date offset: business target=%s -> API match date=%s (offset=%+d)",
+            target_date,
+            api_match_date,
+            SMS_REMINDER_API_ENDDATE_OFFSET_DAYS,
+        )
 
     for member in members:
         member_id = member.get("id") or member.get("memberid")
@@ -170,7 +193,7 @@ def find_members_expiring_on(
 
         for ms in memberships:
             enddate = gatekeeper_date_to_str(ms.get("enddate"))
-            if not enddate or enddate != target_date:
+            if not enddate or enddate != api_match_date:
                 continue
 
             if member_id in seen_ids:
@@ -193,7 +216,8 @@ def find_members_expiring_on(
                 {
                     "memberid": member_id,
                     "name": str(member.get("name") or "Member"),
-                    "enddate": enddate,
+                    "enddate": target_date,
+                    "api_enddate": enddate,
                 }
             )
             seen_ids.add(member_id)

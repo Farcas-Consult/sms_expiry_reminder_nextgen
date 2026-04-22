@@ -75,6 +75,17 @@ except ValueError:
 _dry_run = os.getenv("SMS_REMINDER_DRY_RUN", "true").strip().lower()
 DRY_RUN = _dry_run in ("1", "true", "yes", "on")
 
+# Gatekeeper API date adjustment.
+# Use this when the API end date is consistently offset from the business/UI date.
+# Example: if the API shows 2026-04-23 while the UI/business expiry is 2026-04-22,
+# set this to 1 so a "tomorrow" reminder matches API date = tomorrow + 1 day.
+try:
+    SMS_REMINDER_API_ENDDATE_OFFSET_DAYS = int(
+        os.getenv("SMS_REMINDER_API_ENDDATE_OFFSET_DAYS", "0")
+    )
+except ValueError:
+    SMS_REMINDER_API_ENDDATE_OFFSET_DAYS = 0
+
 # Optional: when DRY_RUN is true, send one real SMS to this number to verify Onfon (e.g. 254712345678).
 # No SMS are sent to expiring members; only this test number receives one message.
 SMS_REMINDER_TEST_PHONE = os.getenv("SMS_REMINDER_TEST_PHONE", "").strip()
